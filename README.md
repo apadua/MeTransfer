@@ -11,6 +11,7 @@ A self-hosted photo delivery platform for photographers. Upload photos, share a 
 - **Gallery Management** — rename galleries inline, set cover images, copy links, delete from the dashboard
 - **Custom Logo** — upload your own logo from the dashboard; shown on both admin and client pages; revert to default anytime
 - **Social Media Previews** — auto-generated OG images (1200×630) injected into share links
+- **Multi-Language Support** — client pages auto-detect browser language; supports English, Portuguese, Spanish, Italian, and French
 - **No Database Required** — file-based storage, simple to deploy and back up
 
 ---
