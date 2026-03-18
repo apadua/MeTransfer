@@ -19,7 +19,7 @@ if (TRUST_PROXY > 0) {
     app.set('trust proxy', TRUST_PROXY);
 }
 
-// Security headers â€” applied to every response
+// Security headers — applied to every response
 app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -27,7 +27,7 @@ app.use((_req, res, next) => {
     next();
 });
 
-// Admin password loaded from .env file â€” must be set or the server refuses to start
+// Admin password loaded from .env file — must be set or the server refuses to start
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 if (!ADMIN_PASSWORD) {
     console.error('FATAL: ADMIN_PASSWORD environment variable is not set. Set it in your .env file.');
@@ -38,7 +38,7 @@ if (!ADMIN_PASSWORD) {
 const MAX_PHOTO_BYTES = parseInt(process.env.MAX_UPLOAD_MB || '200') * 1024 * 1024;
 const MAX_BACKGROUND_BYTES = parseInt(process.env.MAX_BACKGROUND_MB || '20') * 1024 * 1024;
 
-// Install directory â€” where Node.js stores uploads, backgrounds, and galleries.json
+// Install directory — where Node.js stores uploads, backgrounds, and galleries.json
 // Docker: always /data (set via environment in docker-compose.yml)
 // Bare-metal: defaults to the project directory
 const DATA_DIR = process.env.INSTALL_DIR || __dirname;
@@ -46,7 +46,7 @@ const DATA_DIR = process.env.INSTALL_DIR || __dirname;
 const THUMBNAILS_DIR = path.join(DATA_DIR, 'thumbnails');
 const OG_CACHE_DIR   = path.join(DATA_DIR, 'og-cache');
 
-// UUID v4 validation regex â€” used by middleware and reconcileGalleries (must be declared early)
+// UUID v4 validation regex — used by middleware and reconcileGalleries (must be declared early)
 const UUID_V4_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 // Data store for galleries (in production, use a database)
@@ -75,8 +75,8 @@ function saveGalleries() {
 
 // Reconcile galleries.json with the uploads directory on disk.
 // Runs once on startup to handle two cases:
-//   1. Entry in JSON but no uploads folder â†’ remove the stale entry
-//   2. Uploads folder exists but no JSON entry â†’ recover with placeholder metadata
+//   1. Entry in JSON but no uploads folder → remove the stale entry
+//   2. Uploads folder exists but no JSON entry → recover with placeholder metadata
 function reconcileGalleries() {
     const uploadsDir = path.join(DATA_DIR, 'uploads');
     let changed = false;
@@ -215,7 +215,7 @@ const uploadBackground = multer({
 // Logo uploads accept raster images and SVG; stored in memory then written to DATA_DIR
 const uploadLogo = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB cap â€” logos should be small
+    limits: { fileSize: 5 * 1024 * 1024 }, // 5 MB cap — logos should be small
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
         const allowed = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg'];
@@ -238,7 +238,7 @@ function validateGalleryId(req, res, next) {
     next();
 }
 
-// Filename validation â€” prevents path traversal on per-photo endpoints
+// Filename validation — prevents path traversal on per-photo endpoints
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9._\-]+$/;
 
 function validateFilename(req, res, next) {
@@ -258,7 +258,7 @@ function requireAuth(req, res, next) {
     }
 }
 
-// Rate limiter for the login endpoint â€” 10 attempts per 15 minutes per IP
+// Rate limiter for the login endpoint — 10 attempts per 15 minutes per IP
 const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 10,
@@ -267,7 +267,7 @@ const authLimiter = rateLimit({
     message: { error: 'Too many login attempts, please try again in 15 minutes' }
 });
 
-// Rate limiter for public image-generation endpoints â€” 600 requests per minute per IP
+// Rate limiter for public image-generation endpoints — 600 requests per minute per IP
 // Prevents abuse of CPU-intensive sharp processing on unauthenticated routes
 const imageLimiter = rateLimit({
     windowMs: 60 * 1000,
@@ -294,7 +294,7 @@ app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
-// Serve the logo â€” custom file in DATA_DIR takes precedence over the bundled logo.svg
+// Serve the logo — custom file in DATA_DIR takes precedence over the bundled logo.svg
 const LOGO_CONTENT_TYPES = {
     '.svg':  'image/svg+xml',
     '.png':  'image/png',
@@ -412,7 +412,7 @@ app.post('/api/gallery/:galleryId/upload', requireAuth, validateGalleryId, uploa
     });
 });
 
-// Upload/replace background image â€” converts to JPEG via sharp
+// Upload/replace background image — converts to JPEG via sharp
 app.post('/api/gallery/:galleryId/background', requireAuth, validateGalleryId, uploadBackground.single('background'), async (req, res) => {
     const { galleryId } = req.params;
     const gallery = galleries.get(galleryId);
@@ -454,7 +454,7 @@ app.post('/api/gallery/:galleryId/background', requireAuth, validateGalleryId, u
     }
 });
 
-// Serve background image (legacy route â€” kept for backwards compatibility)
+// Serve background image (legacy route — kept for backwards compatibility)
 app.get('/api/background/:galleryId', validateGalleryId, (req, res) => {
     const { galleryId } = req.params;
     const backgroundsDir = path.join(DATA_DIR, 'backgrounds');
@@ -590,7 +590,7 @@ app.get('/api/gallery/:galleryId/download/:filename', validateGalleryId, validat
     res.download(filePath, filename);
 });
 
-// Serve/generate OG image (1200Ã—630 JPEG, cached)
+// Serve/generate OG image (1200×630 JPEG, cached)
 app.get('/api/gallery/:galleryId/og-image', imageLimiter, validateGalleryId, async (req, res) => {
     const { galleryId } = req.params;
     const cacheFile = path.join(OG_CACHE_DIR, `${galleryId}.jpg`);
@@ -626,7 +626,7 @@ app.get('/api/gallery/:galleryId/og-image', imageLimiter, validateGalleryId, asy
     }
 });
 
-// Customer download page â€” serves HTML with OG meta tags injected
+// Customer download page — serves HTML with OG meta tags injected
 app.get('/download/:galleryId', validateGalleryId, (req, res) => {
     const { galleryId } = req.params;
     const galleryPath = path.join(DATA_DIR, 'uploads', galleryId);
@@ -651,7 +651,7 @@ app.get('/download/:galleryId', validateGalleryId, (req, res) => {
     res.send(html.replace('<head>', `<head>\n    ${ogTags}`));
 });
 
-// Preview page â€” serves HTML with OG meta tags injected
+// Preview page — serves HTML with OG meta tags injected
 app.get('/preview/:galleryId', validateGalleryId, (req, res) => {
     const { galleryId } = req.params;
     const galleryPath = path.join(DATA_DIR, 'uploads', galleryId);
@@ -724,7 +724,6 @@ app.get('/api/gallery/:galleryId/download', validateGalleryId, (req, res) => {
         return res.status(404).json({ error: 'No files in gallery' });
     }
 
-    const gallery = galleries.get(galleryId);
     const eventName = gallery && gallery.eventName ? gallery.eventName : 'photos';
 
     const safeFileName = eventName
@@ -824,7 +823,7 @@ app.delete('/api/gallery/:galleryId', requireAuth, validateGalleryId, (req, res)
     res.json({ success: true });
 });
 
-// Error handling â€” never expose internal details (file paths, stack traces) to the client
+// Error handling — never expose internal details (file paths, stack traces) to the client
 app.use((err, req, res, next) => {
     console.error(err);
     const status = err.status || err.statusCode || 500;
@@ -836,5 +835,5 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-    console.log(`\nðŸ“¸ MeTransfer is running on port ${PORT}\n`);
+    console.log(`\n📸 MeTransfer is running on port ${PORT}\n`);
 });
