@@ -284,7 +284,12 @@
                 
                 // Set download link
                 document.getElementById('downloadBtn').href = `/api/gallery/${galleryId}/download`;
-                
+
+                // Hide download button if downloads are disabled
+                if (data.downloadsEnabled === false) {
+                    document.getElementById('downloadBtn').style.display = 'none';
+                }
+
                 // Set preview link
                 document.getElementById('previewLink').href = `/preview/${galleryId}`;
                 
