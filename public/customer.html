@@ -301,6 +301,11 @@
         }
         
         loadGallery();
+
+        // Disable right-click on images to prevent casual saving
+        document.addEventListener('contextmenu', (e) => {
+            if (e.target.tagName === 'IMG') e.preventDefault();
+        });
     </script>
 </body>
 </html>
