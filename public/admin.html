@@ -1373,7 +1373,7 @@
                                            onchange="toggleDownloads('${g.id}', this.checked)">
                                     <span class="toggle-track"></span>
                                 </span>
-                                Downloads
+                                Allow downloads
                             </label>
                         </div>
                         <div class="gallery-actions">
@@ -1576,6 +1576,7 @@
                     body: JSON.stringify({ enabled })
                 });
                 if (!res.ok) throw new Error('Toggle failed');
+                loadGalleries(); // refresh UI from server state
             } catch (err) {
                 alert('Could not update download setting: ' + err.message);
                 loadGalleries(); // revert UI to server state
