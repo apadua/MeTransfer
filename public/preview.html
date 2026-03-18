@@ -674,6 +674,13 @@
                 // Set download all button
                 document.getElementById('downloadAllBtn').href = `/api/gallery/${galleryId}/download`;
 
+                // Hide download controls if downloads are disabled
+                const downloadsEnabled = info.downloadsEnabled !== false;
+                if (!downloadsEnabled) {
+                    document.getElementById('downloadAllBtn').style.display = 'none';
+                    document.getElementById('lightboxDownload').style.display = 'none';
+                }
+
                 // Load background
                 if (info.background) {
                     const heroBg = document.getElementById('heroBg');
@@ -682,7 +689,7 @@
                 }
 
                 // Render gallery
-                renderGallery();
+                renderGallery(downloadsEnabled);
 
             } catch (err) {
                 console.error(err);
@@ -691,7 +698,7 @@
             }
         }
 
-        function renderGallery() {
+        function renderGallery(downloadsEnabled = true) {
             const grid = document.getElementById('galleryGrid');
             
             grid.innerHTML = photos.map((photo, index) => `
@@ -704,11 +711,12 @@
                     >
                     <div class="photo-overlay">
                         <span class="photo-name">${photo.filename}</span>
+                        ${downloadsEnabled ? `
                         <a class="photo-download" href="/api/gallery/${galleryId}/download/${encodeURIComponent(photo.filename)}" onclick="event.stopPropagation();" download>
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M12 4v12m0 0l-4-4m4 4l4-4" stroke-linecap="round" stroke-linejoin="round"/>
                             </svg>
-                        </a>
+                        </a>` : ''}
                     </div>
                 </div>
             `).join('');
