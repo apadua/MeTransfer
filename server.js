@@ -792,14 +792,25 @@ app.delete('/api/gallery/:galleryId', requireAuth, validateGalleryId, (req, res)
     res.json({ success: true });
 });
 
-// Error handling — never expose internal details (file paths, stack traces) to the client
+// Error handling — never expose internal details (file paths, stack traces) to the client.
+// 4xx responses for client-fixable problems let the upload client skip retries that
+// would just waste cellular data; 5xx remains retryable.
 app.use((err, req, res, next) => {
     console.error(err);
-    const status = err.status || err.statusCode || 500;
-    // Multer errors have a user-safe code; surface only those
     if (err.code === 'LIMIT_FILE_SIZE') {
         return res.status(413).json({ error: 'File too large' });
     }
+    if (err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_PART_COUNT') {
+        return res.status(413).json({ error: 'Too many files in one batch' });
+    }
+    if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+        return res.status(400).json({ error: 'Unexpected upload field' });
+    }
+    // fileFilter rejections come through as plain Errors (no multer .code); preserve the message
+    if (!err.code && typeof err.message === 'string' && err.message.startsWith('Only ')) {
+        return res.status(415).json({ error: err.message });
+    }
+    const status = err.status || err.statusCode || 500;
     res.status(status).json({ error: 'Internal server error' });
 });
 

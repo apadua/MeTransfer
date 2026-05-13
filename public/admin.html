@@ -854,6 +854,7 @@
                     <button class="copy-btn" onclick="copyLink('downloadLinkInput')">Copy</button>
                 </div>
             </div>
+            <div id="failedPhotosNotice" style="display:none; margin-top:18px; padding:12px 14px; background:rgba(192,57,43,0.08); border:1px solid rgba(192,57,43,0.25); border-radius:6px; color:#c0392b; font-size:0.9rem; text-align:left;"></div>
             <button class="new-upload-btn" onclick="resetForm()">Create Another Gallery</button>
         </div>
 
@@ -898,10 +899,12 @@
                 <input type="file" class="file-input" id="bgInput" accept="image/*">
             </div>
             
+            <div id="preflightError" style="display:none; color:#c0392b; background:rgba(192,57,43,0.08); border:1px solid rgba(192,57,43,0.25); padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:0.9rem;"></div>
+
             <button class="create-btn" id="createBtn" onclick="createGallery()" disabled>
                 Create Gallery & Get Link
             </button>
-            
+
             <div class="progress-container" id="progressContainer">
                 <div class="progress-bar">
                     <div class="progress-fill" id="progressFill"></div>
@@ -925,6 +928,193 @@
         let selectedFiles = [];
         let selectedBgFile = null;
         let adminPassword = '';
+
+        // --- Upload resilience tuning ---
+        // Batches: small enough that a network blip costs only one batch, large enough that
+        // overhead stays low. Concurrency 3 saturates gigabit (multiple congestion windows)
+        // and behaves well on cellular without over-subscribing the radio.
+        const BATCH_FILE_COUNT = 20;
+        const BATCH_MAX_BYTES = 100 * 1024 * 1024;
+        const BATCH_CONCURRENCY = 3;
+        const RETRY_ATTEMPTS = 5;
+        const RETRY_BASE_MS = 2000;
+        const RETRY_CAP_MS = 60 * 1000;
+        const BATCH_TIMEOUT_MS = 10 * 60 * 1000;
+        // Mirrors server.js fileFilter; client-side rejection avoids spending cellular bytes on doomed uploads
+        const ALLOWED_EXT_RE = /\.(jpe?g|png|gif|webp|tiff|bmp|raw|cr2|nef|arw)$/i;
+        // Mirrors server.js MAX_UPLOAD_MB default; the server will still enforce the real limit
+        const CLIENT_PER_FILE_MAX_BYTES = 200 * 1024 * 1024;
+        // Mirrors server.js filename sanitizer at server.js:180
+        const SAFE_NAME_RE = /[^a-zA-Z0-9._-]/g;
+
+        function sanitizeAndDedupe(files) {
+            // Apply the same transform the server applies, then disambiguate collisions on the
+            // client so two files don't silently overwrite each other on disk. Returns
+            // { uploads: [{ file, uploadName }], renamed: [{ original, uploadName }] }.
+            const seen = new Map();
+            const uploads = [];
+            const renamed = [];
+            for (const file of files) {
+                const safe = file.name.replace(SAFE_NAME_RE, '_');
+                let uploadName = safe;
+                if (seen.has(safe)) {
+                    const n = seen.get(safe) + 1;
+                    seen.set(safe, n);
+                    const dot = safe.lastIndexOf('.');
+                    const base = dot > 0 ? safe.slice(0, dot) : safe;
+                    const ext = dot > 0 ? safe.slice(dot) : '';
+                    uploadName = `${base}__${n}${ext}`;
+                    renamed.push({ original: file.name, uploadName });
+                } else {
+                    seen.set(safe, 1);
+                }
+                // Wrap in a new File so FormData sends the deduped name
+                uploads.push({ file: new File([file], uploadName, { type: file.type }), uploadName });
+            }
+            return { uploads, renamed };
+        }
+
+        function validateBeforeUpload(files) {
+            if (files.length === 0) return { ok: false, message: 'Select at least one photo.' };
+            const tooBig = [];
+            const wrongType = [];
+            for (const f of files) {
+                if (f.size > CLIENT_PER_FILE_MAX_BYTES) tooBig.push(f.name);
+                if (!ALLOWED_EXT_RE.test(f.name) && !(f.type || '').startsWith('image/')) wrongType.push(f.name);
+            }
+            if (tooBig.length) return { ok: false, message: `Too large (max ${Math.round(CLIENT_PER_FILE_MAX_BYTES / 1024 / 1024)} MB): ${tooBig.slice(0, 5).join(', ')}${tooBig.length > 5 ? ` and ${tooBig.length - 5} more` : ''}` };
+            if (wrongType.length) return { ok: false, message: `Not an image: ${wrongType.slice(0, 5).join(', ')}${wrongType.length > 5 ? ` and ${wrongType.length - 5} more` : ''}` };
+            return { ok: true };
+        }
+
+        function chunkFiles(uploads) {
+            // Pack into batches honoring both file count and byte budget.
+            const batches = [];
+            let current = [];
+            let currentBytes = 0;
+            for (const u of uploads) {
+                const size = u.file.size;
+                if (current.length > 0 && (current.length >= BATCH_FILE_COUNT || currentBytes + size > BATCH_MAX_BYTES)) {
+                    batches.push(current);
+                    current = [];
+                    currentBytes = 0;
+                }
+                current.push(u);
+                currentBytes += size;
+            }
+            if (current.length) batches.push(current);
+            return batches;
+        }
+
+        function sleep(ms) {
+            return new Promise(resolve => setTimeout(resolve, ms));
+        }
+
+        async function runWithConcurrency(items, limit, worker) {
+            // Simple pool: at most `limit` worker promises in flight.
+            const results = new Array(items.length);
+            let next = 0;
+            async function drain() {
+                while (true) {
+                    const i = next++;
+                    if (i >= items.length) return;
+                    results[i] = await worker(items[i], i);
+                }
+            }
+            const runners = [];
+            for (let i = 0; i < Math.min(limit, items.length); i++) runners.push(drain());
+            await Promise.all(runners);
+            return results;
+        }
+
+        function uploadBatchOnce(batch, target, onProgress) {
+            // One attempt, no retry. Resolves to { status, body } on completion (success OR
+            // HTTP error response); rejects only for transport-level failures (network, timeout, abort).
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                const url = target.kind === 'create'
+                    ? '/api/gallery/create'
+                    : `/api/gallery/${encodeURIComponent(target.galleryId)}/upload`;
+                xhr.open('POST', url);
+                xhr.setRequestHeader('X-Admin-Password', adminPassword);
+                xhr.timeout = BATCH_TIMEOUT_MS;
+
+                xhr.upload.onprogress = (e) => {
+                    if (e.lengthComputable) onProgress(e.loaded);
+                };
+                xhr.onload = () => {
+                    let body = {};
+                    try { body = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+                    resolve({ status: xhr.status, body });
+                };
+                xhr.onerror = () => reject(new Error('Network error'));
+                xhr.ontimeout = () => reject(new Error('Upload timed out'));
+                xhr.onabort = () => reject(new Error('Upload aborted'));
+
+                const form = new FormData();
+                if (target.kind === 'create') form.append('eventName', target.eventName);
+                for (const u of batch) form.append('photos', u.file, u.uploadName);
+                xhr.send(form);
+            });
+        }
+
+        async function uploadBatchWithRetry(batch, target, onBatchProgress) {
+            // Retry transient failures with exponential backoff + full jitter.
+            // 4xx is a client problem (file too big, wrong type, etc.) — don't retry, it'll just fail again.
+            let lastError = null;
+            let lastBatchBytes = 0;
+            const reportProgress = (loaded) => {
+                onBatchProgress(loaded - lastBatchBytes);
+                lastBatchBytes = loaded;
+            };
+            for (let attempt = 0; attempt < RETRY_ATTEMPTS; attempt++) {
+                lastBatchBytes = 0;
+                try {
+                    const { status, body } = await uploadBatchOnce(batch, target, reportProgress);
+                    if (status >= 200 && status < 300) return { ok: true, body };
+                    if (status >= 400 && status < 500) {
+                        return { ok: false, error: body.error || `HTTP ${status}`, retryable: false };
+                    }
+                    lastError = new Error(body.error || `HTTP ${status}`);
+                } catch (err) {
+                    lastError = err;
+                }
+                // Roll back any progress reported on the failed attempt so the next attempt counts fresh
+                onBatchProgress(-lastBatchBytes);
+                if (attempt < RETRY_ATTEMPTS - 1) {
+                    const backoff = Math.min(RETRY_CAP_MS, RETRY_BASE_MS * Math.pow(2, attempt));
+                    await sleep(Math.random() * backoff);
+                }
+            }
+            return { ok: false, error: lastError ? lastError.message : 'Upload failed', retryable: true };
+        }
+
+        function showPreflightError(message) {
+            const el = document.getElementById('preflightError');
+            el.textContent = message;
+            el.style.display = 'block';
+        }
+
+        function hidePreflightError() {
+            const el = document.getElementById('preflightError');
+            el.style.display = 'none';
+            el.textContent = '';
+        }
+
+        function showTransientToast(text, kind) {
+            // kind: 'success' | 'error'
+            const toast = document.getElementById('uploadToast');
+            const spinner = document.getElementById('toastSpinner');
+            const success = document.getElementById('toastSuccess');
+            const error = document.getElementById('toastError');
+            const msg = document.getElementById('toastMessage');
+            spinner.style.display = 'none';
+            success.style.display = kind === 'success' ? 'block' : 'none';
+            error.style.display = kind === 'error' ? 'block' : 'none';
+            msg.textContent = text;
+            toast.className = 'upload-toast visible ' + kind;
+            setTimeout(() => toast.classList.remove('visible', kind), kind === 'error' ? 4000 : 2000);
+        }
 
         // Check for saved password
         const savedPassword = sessionStorage.getItem('adminPassword');
@@ -1041,12 +1231,14 @@
             selectedFiles = [...selectedFiles, ...files];
             updateFileList();
             document.getElementById('createBtn').disabled = selectedFiles.length === 0;
+            hidePreflightError();
         }
 
         function removeFile(index) {
             selectedFiles.splice(index, 1);
             updateFileList();
             document.getElementById('createBtn').disabled = selectedFiles.length === 0;
+            hidePreflightError();
         }
 
         function formatFileSize(bytes) {
@@ -1116,69 +1308,141 @@
         }
 
         async function createGallery() {
+            hidePreflightError();
             const eventName = document.getElementById('eventName').value.trim() || 'Untitled Event';
-            
-            const formData = new FormData();
-            formData.append('eventName', eventName);
-            selectedFiles.forEach(file => formData.append('photos', file));
-            
-            document.getElementById('createBtn').disabled = true;
-            document.getElementById('progressContainer').classList.add('visible');
-            
+
+            const validation = validateBeforeUpload(selectedFiles);
+            if (!validation.ok) {
+                showPreflightError(validation.message);
+                return;
+            }
+
+            const { uploads, renamed } = sanitizeAndDedupe(selectedFiles);
+            const batches = chunkFiles(uploads);
+            const totalBytes = uploads.reduce((s, u) => s + u.file.size, 0);
+            const totalFiles = uploads.length;
+
+            const createBtn = document.getElementById('createBtn');
+            const progressContainer = document.getElementById('progressContainer');
+            const progressFill = document.getElementById('progressFill');
+            const progressText = document.getElementById('progressText');
+
+            createBtn.disabled = true;
+            progressContainer.classList.add('visible');
+            progressFill.style.width = '0%';
+
+            let uploadedBytes = 0;
+            let uploadedFiles = 0;
+            const updateProgress = () => {
+                const pct = totalBytes > 0 ? Math.min(100, Math.round((uploadedBytes / totalBytes) * 100)) : 0;
+                progressFill.style.width = pct + '%';
+                progressText.textContent = `Uploaded ${uploadedFiles} / ${totalFiles} photos · ${pct}%`;
+            };
+            updateProgress();
+
+            const failed = []; // { name, error }
+
             try {
-                // Upload photos
-                const xhr = new XMLHttpRequest();
-                xhr.open('POST', '/api/gallery/create');
-                xhr.setRequestHeader('X-Admin-Password', adminPassword);
-                
-                xhr.upload.onprogress = (e) => {
-                    if (e.lengthComputable) {
-                        const pct = Math.round((e.loaded / e.total) * 100);
-                        document.getElementById('progressFill').style.width = pct + '%';
-                        document.getElementById('progressText').textContent = `Uploading... ${pct}%`;
-                    }
-                };
-                
-                const result = await new Promise((resolve, reject) => {
-                    xhr.onload = () => {
-                        if (xhr.status === 200) {
-                            resolve(JSON.parse(xhr.responseText));
+                // First batch creates the gallery; we need its id before subsequent batches can append.
+                const firstBatch = batches[0];
+                const firstResult = await uploadBatchWithRetry(
+                    firstBatch,
+                    { kind: 'create', eventName },
+                    (delta) => { uploadedBytes += delta; updateProgress(); }
+                );
+
+                if (!firstResult.ok) {
+                    showPreflightError(firstResult.retryable
+                        ? `Couldn't reach the server after ${RETRY_ATTEMPTS} attempts. Check your connection and try again. (${firstResult.error})`
+                        : `Upload rejected: ${firstResult.error}`);
+                    return;
+                }
+
+                const galleryId = firstResult.body.galleryId;
+                uploadedFiles += firstBatch.length;
+                updateProgress();
+
+                // Subsequent batches go to /upload, in parallel.
+                const remaining = batches.slice(1);
+                if (remaining.length) {
+                    await runWithConcurrency(remaining, BATCH_CONCURRENCY, async (batch) => {
+                        const res = await uploadBatchWithRetry(
+                            batch,
+                            { kind: 'append', galleryId },
+                            (delta) => { uploadedBytes += delta; updateProgress(); }
+                        );
+                        if (res.ok) {
+                            uploadedFiles += batch.length;
+                            updateProgress();
                         } else {
-                            const body = JSON.parse(xhr.responseText || '{}');
-                            reject(new Error(body.error || 'Upload failed'));
+                            for (const u of batch) failed.push({ name: u.uploadName, error: res.error });
                         }
-                    };
-                    xhr.onerror = () => reject(new Error('Upload failed'));
-                    xhr.send(formData);
-                });
-                
-                // Upload background if selected
-                if (selectedBgFile) {
-                    document.getElementById('progressText').textContent = 'Uploading cover image...';
-                    const bgFormData = new FormData();
-                    bgFormData.append('background', selectedBgFile);
-                    
-                    await fetch(`/api/gallery/${result.galleryId}/background`, {
-                        method: 'POST',
-                        headers: { 'X-Admin-Password': adminPassword },
-                        body: bgFormData
                     });
                 }
-                
-                // Show result
+
+                // Background image — separate endpoint, surface failures explicitly.
+                let backgroundFailed = false;
+                if (selectedBgFile) {
+                    progressText.textContent = 'Uploading cover image...';
+                    try {
+                        const bgFormData = new FormData();
+                        bgFormData.append('background', selectedBgFile);
+                        const bgRes = await fetch(`/api/gallery/${galleryId}/background`, {
+                            method: 'POST',
+                            headers: { 'X-Admin-Password': adminPassword },
+                            body: bgFormData
+                        });
+                        if (!bgRes.ok) {
+                            backgroundFailed = true;
+                            const bgBody = await bgRes.json().catch(() => ({}));
+                            console.warn('Background upload failed:', bgRes.status, bgBody.error);
+                        }
+                    } catch (err) {
+                        backgroundFailed = true;
+                        console.warn('Background upload failed:', err);
+                    }
+                }
+
+                // Render result. The gallery exists at this point regardless of partial batch failures.
                 const baseUrl = window.location.origin;
-                document.getElementById('downloadLinkInput').value = `${baseUrl}/download/${result.galleryId}`;
-                document.getElementById('resultEventName').textContent = `${eventName} • ${result.fileCount} photos`;
-                
+                document.getElementById('downloadLinkInput').value = `${baseUrl}/download/${galleryId}`;
+                const successCount = totalFiles - failed.length;
+                document.getElementById('resultEventName').textContent = `${eventName} • ${successCount} photos`;
+
+                const notice = document.getElementById('failedPhotosNotice');
+                const notices = [];
+                if (failed.length) {
+                    const list = failed.slice(0, 10).map(f => escapeHtml(f.name)).join(', ');
+                    const more = failed.length > 10 ? ` and ${failed.length - 10} more` : '';
+                    notices.push(`<strong>${failed.length} photo${failed.length === 1 ? '' : 's'} failed to upload:</strong><br>${list}${more}<br><br>Re-select just those files and click Create Gallery again to add them.`);
+                }
+                if (backgroundFailed) {
+                    notices.push('<strong>Cover image upload failed.</strong> You can retry it from the gallery list below.');
+                }
+                if (renamed.length) {
+                    const list = renamed.slice(0, 5).map(r => `${escapeHtml(r.original)} → ${escapeHtml(r.uploadName)}`).join('<br>');
+                    const more = renamed.length > 5 ? `<br>and ${renamed.length - 5} more` : '';
+                    notices.push(`<strong>${renamed.length} file${renamed.length === 1 ? '' : 's'} renamed to avoid collisions:</strong><br>${list}${more}`);
+                }
+                if (notices.length) {
+                    notice.innerHTML = notices.join('<hr style="border:none; border-top:1px solid rgba(192,57,43,0.2); margin:10px 0;">');
+                    notice.style.display = 'block';
+                } else {
+                    notice.style.display = 'none';
+                    notice.innerHTML = '';
+                }
+
                 document.getElementById('uploadSection').style.display = 'none';
                 document.getElementById('resultSection').classList.add('visible');
-                
+
                 loadGalleries();
-                
+
             } catch (err) {
-                alert('Error creating gallery: ' + err.message);
+                console.error(err);
+                showPreflightError('Unexpected error: ' + err.message);
             } finally {
-                document.getElementById('progressContainer').classList.remove('visible');
+                createBtn.disabled = selectedFiles.length === 0;
+                progressContainer.classList.remove('visible');
             }
         }
 
@@ -1194,6 +1458,10 @@
             document.getElementById('progressFill').style.width = '0%';
             document.getElementById('resultSection').classList.remove('visible');
             document.getElementById('uploadSection').style.display = 'block';
+            hidePreflightError();
+            const notice = document.getElementById('failedPhotosNotice');
+            notice.style.display = 'none';
+            notice.innerHTML = '';
         }
 
         async function checkLogoState() {
